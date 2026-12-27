@@ -8,11 +8,20 @@ requires-python = ">=3.13"
 dependencies = [
     "mcp[cli]>=1.27,<2",
     "httpx>=0.28",
-    "minecraft-wiki-mdifier",
+    "minecraft-wiki-mdifier>=0.3,<0.4",
+    # Provides the Pandoc executable that minecraft-wiki-mdifier needs.
+    "pypandoc-binary>=1.15",
 ]
 
 [project.scripts]
 minecraft-wiki-mcp = "minecraft_wiki_mcp.server:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.uv]
+# pypandoc-binary installs the same files as pypandoc, so only install one.
+override-dependencies = ["pypandoc ; sys_platform == 'never'"]
 
 [build-system]
 requires = ["hatchling"]

@@ -15,6 +15,7 @@ An MCP Server for browsing the official Minecraft Wiki!
 - **Section Access** — Read specific sections as raw wikitext
 - **Full Page Content** — Retrieve the entire page when you need everything
 - **Category Browsing** — Explore wiki categories and their member pages
+- **Page History** — Read old revisions and compare them, e.g. between two Minecraft versions
 - **Redirect Resolution** — Follow redirects to find the canonical page
 - **Multi-Language Support** — Connect to any language version of the Minecraft Wiki
 
@@ -167,6 +168,26 @@ Configure host, port, and security via environment variables:
 | `minecraft_wiki_get_categories` | Get categories for a page, or browse categories by prefix |
 | `minecraft_wiki_get_category_members` | List all pages in a category |
 
+### Page History
+
+| Tool | Description |
+|------|-------------|
+| `minecraft_wiki_get_history` | List a page's revisions, by date or by Java Edition version |
+| `minecraft_wiki_compare_revisions` | Show what changed between two revisions, section by section |
+
+`minecraft_wiki_get_page` and `minecraft_wiki_get_section` also accept a `revision` to read an old version of a page.
+
+To answer something like *"What changed in the protocol between 1.21.5 and 1.21.11?"*, an LLM should:
+
+1. Call `minecraft_wiki_get_history` once per version with `minecraft_version` to get a revision ID for each
+2. Call `minecraft_wiki_compare_revisions` with both IDs to get the list of changed sections
+3. Call it again with `sections` to read the diffs that matter
+
+Good to know:
+
+- Revisions are matched to versions by release date (from Mojang's version manifest), and the wiki is often updated some time after a release. The edit comments help to confirm which version a revision describes.
+- Diffs show raw wikitext. Old revisions that are read as Markdown are rendered with today's templates, so generated values such as packet IDs may be newer than the revision.
+
 ### Recommended Workflow
 
 For best results, LLMs should follow this pattern:
@@ -184,8 +205,8 @@ uv sync
 # Run with the MCP Inspector for interactive testing
 uv run mcp dev src/minecraft_wiki_mcp/server.py
 
-# Syntax check
-uv run python -m py_compile src/minecraft_wiki_mcp/server.py
+# Run the tests
+uv run pytest
 ```
 
 ## Acknowledgements

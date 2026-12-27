@@ -9,6 +9,10 @@ Recommended workflow for LLMs:
   2. ``minecraft_wiki_get_page`` — get the lead summary + section list
   3. ``minecraft_wiki_get_section`` — dive into a specific section
 
+To see how a page changed over time:
+  1. ``minecraft_wiki_get_history`` — find the revisions to look at
+  2. ``minecraft_wiki_compare_revisions`` — see what changed between them
+
 Transports:
   stdio             — default, for local MCP clients (Claude Desktop, Claude Code, etc.)
   streamable-http   — for remote/multi-client access over HTTP
@@ -29,21 +33,27 @@ import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
+from datetime import date, datetime, time, timezone
 
 import httpx
 from mcp.server.fastmcp import Context, FastMCP
 from mcp.server.session import ServerSession
 from minecraft_wiki_mdifier.cache import get_or_load_persistent_cache, save_cache
 from minecraft_wiki_mdifier.converter import MarkdownConverter
+from minecraft_wiki_mdifier.exceptions import MdifierError
+from minecraft_wiki_mdifier.wiki import WikiPage
 
 from minecraft_wiki_mcp.models import (
     CategoriesInput,
     CategoryMembersInput,
+    CompareInput,
+    HistoryInput,
     PageInput,
     RedirectInput,
     SearchInput,
     SectionInput,
 )
+from minecraft_wiki_mcp.revision_diff import diff_sections, matches_section
 from minecraft_wiki_mcp.wiki_client import WikiClient, WikiClientError
 
 # ---------------------------------------------------------------------------
@@ -88,7 +98,10 @@ mcp = FastMCP(
         "Recommended workflow: 1) Search for the item/block/entity/structure name, "
         "2) Get the page summary to see available sections, "
         "3) Read specific sections for detailed content. "
-        "Content is returned as clean Markdown."
+        "Content is returned as clean Markdown. "
+        "To see how a page changed over time or between Minecraft versions, use "
+        "minecraft_wiki_get_history to find revision IDs, then "
+        "minecraft_wiki_compare_revisions."
     ),
     lifespan=app_lifespan,
 )
@@ -114,7 +127,12 @@ def _to_markdown_sync(wikitext: str, title: str, api_url: str) -> str:
     cache = get_or_load_persistent_cache()
     converter = MarkdownConverter(lang=lang, template_cache=cache)
     converter.expander.api_url = api_url
-    result = converter._convert_wikitext(wikitext, title)
+    try:
+        result = converter.convert_wiki(
+            WikiPage(title=title, content=wikitext, source="api")
+        )
+    except MdifierError as exc:
+        raise WikiClientError(f"Could not convert '{title}' to Markdown: {exc}") from exc
     try:
         save_cache(cache)
     except Exception:
@@ -132,6 +150,11 @@ async def to_markdown(wikitext: str, title: str, api_url: str) -> str:
 # ---------------------------------------------------------------------------
 # Helper
 # ---------------------------------------------------------------------------
+
+
+def _start_of_day(day: date | None) -> datetime | None:
+    """Midnight UTC of the given day."""
+    return datetime.combine(day, time.min, timezone.utc) if day else None
 
 
 def _get_wiki(ctx: Context[ServerSession, AppContext]) -> WikiClient:
@@ -205,12 +228,16 @@ async def get_page(params: PageInput, ctx: Context[ServerSession, AppContext]) -
     Set ``include_all_content=True`` to get the full page Markdown instead
     (can be very large for some pages).
 
+    Set ``revision`` to read an older version of the page.  Its templates are
+    still rendered in their current form, so generated values such as infobox
+    contents or packet IDs may be newer than the revision itself.
+
     Redirects are resolved automatically.
     """
     wiki = _get_wiki(ctx)
     try:
         if params.include_all_content:
-            page = await wiki.get_page_content(params.title)
+            page = await wiki.get_page_content(params.title, params.revision)
             markdown = await to_markdown(page.wikitext, page.title, API_URL)
             return json.dumps(
                 {
@@ -224,7 +251,7 @@ async def get_page(params: PageInput, ctx: Context[ServerSession, AppContext]) -
                 ensure_ascii=False,
             )
         else:
-            summary = await wiki.get_page_summary(params.title)
+            summary = await wiki.get_page_summary(params.title, params.revision)
             lead_markdown = await to_markdown(summary.lead_wikitext, summary.title, API_URL)
             return json.dumps(
                 {
@@ -261,10 +288,14 @@ async def get_section(
 
     Section 0 is the lead/intro section.  Subsequent sections are numbered
     sequentially.
+
+    Set ``revision`` to read the section from an older version of the page.
     """
     wiki = _get_wiki(ctx)
     try:
-        section = await wiki.get_section(params.title, params.section)
+        section = await wiki.get_section(
+            params.title, params.section, params.revision
+        )
         markdown = await to_markdown(section.wikitext, section.title, API_URL)
         return json.dumps(
             {
@@ -385,6 +416,180 @@ async def resolve_redirect(
         )
     except WikiClientError as e:
         return f"Error: {e}"
+
+
+@mcp.tool(
+    name="minecraft_wiki_get_history",
+    annotations={
+        "title": "Get Wiki Page History",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def get_history(
+    params: HistoryInput, ctx: Context[ServerSession, AppContext]
+) -> str:
+    """List a page's past revisions (newest first) with their edit comments.
+
+    Pass a ``revision`` from the result to ``minecraft_wiki_get_page`` or
+    ``minecraft_wiki_get_section`` to read that version of the page, or pass
+    two to ``minecraft_wiki_compare_revisions`` to see what changed.
+
+    Set ``minecraft_version`` to find the page as it was for a Java Edition
+    version: ``version.revision`` is its last revision before the next version
+    came out.  To compare two Minecraft versions, call this once per version
+    and compare the two ``version.revision`` values.  The wiki is often updated
+    some time after a release, so check the edit comments to confirm which
+    version a revision really describes.
+    """
+    wiki = _get_wiki(ctx)
+    try:
+        if not params.minecraft_version:
+            history = await wiki.get_history(
+                params.title,
+                limit=params.limit,
+                after=_start_of_day(params.after),
+                before=_start_of_day(params.before),
+            )
+            version = None
+        else:
+            period = await wiki.get_version_period(params.minecraft_version)
+            history = await wiki.get_history(
+                params.title,
+                limit=params.limit,
+                after=period.released,
+                before=period.superseded,
+            )
+            version = {
+                "minecraft_version": period.version,
+                "released": period.released.isoformat(),
+                "superseded_by": period.superseded_by,
+                "superseded": period.superseded and period.superseded.isoformat(),
+            }
+            latest = history.revisions
+            if not latest:
+                earlier = await wiki.get_history(
+                    params.title, limit=1, before=period.superseded
+                )
+                latest = earlier.revisions
+                version["note"] = (
+                    "The page was not edited while this version was the latest, so "
+                    "it may still describe an older version."
+                    if latest
+                    else "The page did not exist yet."
+                )
+            version["revision"] = latest[0].revid if latest else None
+    except WikiClientError as e:
+        return f"Error: {e}"
+
+    result = {
+        "title": history.title,
+        "revisions": [
+            {
+                "revision": r.revid,
+                "timestamp": r.timestamp,
+                "comment": r.comment,
+                "size": r.size,
+            }
+            for r in history.revisions
+        ],
+        "has_more": history.has_more,
+    }
+    if version:
+        result = {"title": history.title, "version": version, **result}
+    return json.dumps(result, ensure_ascii=False)
+
+
+@mcp.tool(
+    name="minecraft_wiki_compare_revisions",
+    annotations={
+        "title": "Compare Wiki Page Revisions",
+        "readOnlyHint": True,
+        "destructiveHint": False,
+        "idempotentHint": True,
+        "openWorldHint": True,
+    },
+)
+async def compare_revisions(
+    params: CompareInput, ctx: Context[ServerSession, AppContext]
+) -> str:
+    """Compare two revisions of a page, section by section.
+
+    Returns every changed section with its number of added and removed lines,
+    plus unified diffs of the raw wikitext if they fit into ``max_chars``.  If
+    they don't, only the section list is returned: call again with ``sections``
+    set to the ones you want to read.
+
+    Get revision IDs from ``minecraft_wiki_get_history``.  A renamed or moved
+    section shows up as one removed and one added section.
+    """
+    wiki = _get_wiki(ctx)
+    try:
+        to_revision = params.to_revision
+        if to_revision is None:
+            current = await wiki.get_history(params.title, limit=1)
+            to_revision = current.revisions[0].revid
+        title, (old, new) = await wiki.get_revisions(
+            params.title, [params.from_revision, to_revision]
+        )
+    except WikiClientError as e:
+        return f"Error: {e}"
+
+    changes = await asyncio.to_thread(diff_sections, old.wikitext, new.wikitext)
+    result = {
+        "title": title,
+        "from": {"revision": old.revid, "timestamp": old.timestamp},
+        "to": {"revision": new.revid, "timestamp": new.timestamp},
+    }
+
+    if params.sections:
+        wanted = params.sections
+        changes = [
+            c for c in changes if any(matches_section(c.section, w) for w in wanted)
+        ]
+        unmatched = [
+            w for w in wanted if not any(matches_section(c.section, w) for c in changes)
+        ]
+        if unmatched:
+            result["unchanged_or_unknown_sections"] = unmatched
+
+    result["changed_sections"] = [
+        {
+            "section": c.section,
+            "status": c.status,
+            "added_lines": c.added_lines,
+            "removed_lines": c.removed_lines,
+        }
+        for c in changes
+    ]
+
+    total_chars = sum(len(c.diff) for c in changes)
+    if total_chars > params.max_chars and not params.sections:
+        result["message"] = (
+            f"The diffs are {total_chars} characters long and were left out. Call "
+            "again with 'sections' to read specific ones, or raise 'max_chars'."
+        )
+        return json.dumps(result, ensure_ascii=False)
+
+    diffs: dict[str, str] = {}
+    omitted = []
+    remaining = params.max_chars
+    for c in changes:
+        if len(c.diff) <= remaining:
+            diffs[c.section] = c.diff
+            remaining -= len(c.diff)
+        else:
+            omitted.append({"section": c.section, "chars": len(c.diff)})
+    result["diffs"] = diffs
+    if omitted:
+        result["omitted_diffs"] = omitted
+        result["message"] = (
+            "Some diffs did not fit into 'max_chars'. Request them separately, "
+            "with a higher 'max_chars' if a single one is too long."
+        )
+    return json.dumps(result, ensure_ascii=False)
 
 
 # ---------------------------------------------------------------------------
